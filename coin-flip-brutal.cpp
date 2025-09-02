@@ -2,7 +2,6 @@
 #include <iostream>
 #include <chrono>
 #include <random>
-#include <cassert>
 #include <functional>
 #include <string>
 #include <sstream>
@@ -107,19 +106,47 @@ void spin(BigInt n, Func&& f)
 
 struct Experiment
 {
+    using Generator = std::mt19937;
+    using BitsType = Generator::result_type;
+
+    BigInt n = 0;
     BigInt heads = 0;
     BigInt tails = 0;
 
-    std::minstd_rand gen {std::random_device{}()};
+    Generator gen {std::random_device{}()};
+    BitsType bits{};
+    int bitsCounter = 0;
+
+    Experiment(BigInt n_)
+        : n(n_) {
+        regenBits();
+    }
+
+    void spin() {
+        for (BigInt i = 0; i < n; ++i) {
+            tossCoin();
+        }
+    }
 
     void tossCoin() {
-        int res = gen() & 1;
-        if (res == 1) {
+        if (yieldBit()) {
             ++heads;
-        }
-        else {
+        } else {
             ++tails;
         }
+    }
+
+    bool yieldBit() {
+        if (bitsCounter >= std::numeric_limits<BitsType>::digits) {
+            regenBits();
+        }
+
+        return (bits >> bitsCounter++) & 1;
+    }
+
+    void regenBits() {
+        bitsCounter = 0;
+        bits = gen();
     }
 };
 
@@ -133,12 +160,9 @@ int main()
         4294967296ll * 3,
         4294967296ll * 4,*/
     }) {
-        Experiment experiment;
-        auto dt = measure([&experiment, n]() {
-            spin(n,
-                std::bind(&Experiment::tossCoin, &experiment)
-            );
-        });
+
+        Experiment experiment(n);
+        auto dt = measure(std::bind(&Experiment::spin, &experiment));
 
         BenchmarkStats stats(n, experiment.heads, dt);
         stats.print();
