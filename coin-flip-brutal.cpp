@@ -13,6 +13,8 @@
 #include <thread>
 #include <limits>
 #include <cstdlib>
+#include <algorithm>
+#include <new>
 
 using namespace std::chrono;
 using Clock = steady_clock;
@@ -110,9 +112,55 @@ void spin(BigInt n, Func&& f)
     }
 }
 
+
+struct LCG64 {
+   using result_type = BigInt;
+   uint64_t state;
+
+   LCG64(uint64_t seed = 1) : state(seed) {}
+
+   uint64_t operator()() {
+      state = state * 6364136223846793005ULL + 1;
+      return state; // full 64-bit value
+   }
+};
+
+struct XorShift64 {
+   using result_type = BigInt;
+   uint64_t state;
+
+   XorShift64(uint64_t seed = 88172645463325252ULL) : state(seed) {}
+
+   uint64_t operator()() {
+      state ^= state >> 12;
+      state ^= state << 25;
+      state ^= state >> 27;
+      return state; // full 64-bit random integer
+   }
+};
+
+struct HwRandom64 {
+   using result_type = BigInt;
+
+   HwRandom64(uint64_t seed = 88172645463325252ULL) { (void)seed; }
+
+   uint64_t operator()() {
+      uint64_t val;
+      if (_rdrand64_step(&val)) {
+         return val;
+      }
+      throw std::runtime_error("RDRAND failed");
+   }
+};
+
+struct alignas(std::hardware_destructive_interference_size) IntFuture
+{
+    std::future<BigInt> val;
+};
+
 struct Experiment
 {
-    using Generator = std::mt19937_64;
+    using Generator = LCG64;
     using BitsType = Generator::result_type;
 
     BigInt n = 0;
@@ -131,7 +179,8 @@ struct Experiment
 
     void spin() {
         const BigInt steps = n / BITS_COUNT;
-        const size_t threadsCount = std::thread::hardware_concurrency();
+        constexpr int HEURISTIC_BUSY_THREADS = 2;
+        const size_t threadsCount = std::max(std::thread::hardware_concurrency() - HEURISTIC_BUSY_THREADS, 1u);
         const BigInt chunkSize = steps / threadsCount;
 
         if (chunkSize == 0) {
@@ -154,14 +203,14 @@ struct Experiment
             return localHeads;
         };
 
-        std::vector<std::future<BigInt>> threadHeads(threadsCount - 1);
+        std::vector<IntFuture> threadHeads(threadsCount - 1);
         for (auto& f : threadHeads) {
-            f = std::async(thread);
+            f.val = std::async(thread);
         }
 
         heads += thread();
         for (auto&& fut : threadHeads) {
-            heads += fut.get();
+            heads += fut.val.get();
         }
 
         tails = n - heads;
