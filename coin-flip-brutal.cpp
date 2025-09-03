@@ -8,9 +8,10 @@
 #include <ios>
 #include <type_traits>
 #include <bit>
+#include <future>
 
 using namespace std::chrono;
-using Clock = high_resolution_clock;
+using Clock = steady_clock;
 
 template <typename Dur>
 std::string prettyDuration(Dur dur)
@@ -119,13 +120,30 @@ struct Experiment
 
     Experiment(BigInt n_)
         : n(n_) {
+        if (n % 64 != 0) {
+            std::cerr << "Error: n must be a multiple of 64, got " << n << "\n";
+            std::abort();
+        }
     }
 
     void spin() {
-        for (BigInt i = 0; i < n; i += BITS_COUNT) {
-            BitsType bits = gen();
-            heads += std::popcount(bits);
-        }
+        const BigInt steps = n / BITS_COUNT;
+
+        constexpr size_t THREADS_N = 2;
+        const BigInt chunkSize = steps / THREADS_N;
+
+        const auto thread = [this, chunkSize]() -> BigInt {
+            BigInt localHeads = 0;
+            for (BigInt i = 0; i < chunkSize; ++i) {
+                BitsType bits = gen();
+                localHeads += std::popcount(bits);
+            }
+            return localHeads;
+        };
+
+        auto threadHeads = std::async(std::launch::async, thread);
+        heads += thread();
+        heads += threadHeads.get();
 
         tails = n - heads;
     }
