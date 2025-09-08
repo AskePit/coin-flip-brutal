@@ -16,9 +16,8 @@
 #include <algorithm>
 #include <new>
 #include <immintrin.h>
-#include <string>
-#include <sstream>
 #include <fstream>
+#include <array>
 
 using namespace std::chrono;
 using Clock = steady_clock;
@@ -118,42 +117,14 @@ void spin(BigInt n, Func&& f)
 
 
 struct LCG64 {
-   using result_type = BigInt;
-   uint64_t state;
-
-   LCG64(uint64_t seed = 1) : state(seed) {}
-
-   __forceinline uint64_t operator()() {
-       state = state * 6364136223846793005ULL + 1;
-       return state; // full 64-bit value
-   }
-};
-
-struct XorShift64 {
     using result_type = BigInt;
     uint64_t state;
 
-    XorShift64(uint64_t seed = 88172645463325252ULL) : state(seed) {}
+    LCG64(uint64_t seed = 1) : state(seed) {}
 
-    uint64_t operator()() {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        return state; // full 64-bit random integer
-    }
-};
-
-struct HwRandom64 {
-    using result_type = BigInt;
-
-    HwRandom64(uint64_t seed = 88172645463325252ULL) { (void)seed; }
-
-    uint64_t operator()() {
-        uint64_t val;
-        if (_rdrand64_step(&val)) {
-            return val;
-        }
-        throw std::runtime_error("RDRAND failed");
+    __forceinline uint64_t operator()() {
+        state = state * 6364136223846793005ULL + 1;
+        return state; // full 64-bit value
     }
 };
 
@@ -164,6 +135,7 @@ struct alignas(std::hardware_destructive_interference_size) IntFuture
 
 static constexpr size_t SIMD_BATCH = 32;
 static_assert(SIMD_BATCH % 4 == 0, "shouldda be multiple of four!");
+static constexpr size_t SIMD_BATCH_BITS = SIMD_BATCH * sizeof(BigInt) * CHAR_BIT;
 
 static uint64_t scalarPopcount(const uint64_t* data) {
     uint64_t sum = 0;
@@ -229,8 +201,8 @@ struct Experiment
     static constexpr size_t BITS_COUNT = std::numeric_limits<BitsType>::digits;
 
     void spin(BigInt n) {
-        if (n % (SIMD_BATCH * 64) != 0) {
-            std::cerr << "Error: n must be a multiple of " << SIMD_BATCH << ", got " << n << std::endl;
+        if (n % SIMD_BATCH_BITS != 0) {
+            std::cerr << "Error: n must be a multiple of " << SIMD_BATCH_BITS << ", got " << n << std::endl;
             std::abort();
         }
         const BigInt steps = n / BITS_COUNT;
@@ -375,44 +347,43 @@ static Decimal calcPercent(BigInt nom, BigInt denom, size_t digitsAfterComma) {
 
 class StreambufOverdub : public std::streambuf {
 public:
-   StreambufOverdub(std::streambuf* sb1, std::streambuf* sb2)
-      : sb1(sb1), sb2(sb2) {
-   }
+    StreambufOverdub(std::streambuf* sb1, std::streambuf* sb2)
+        : sb1(sb1), sb2(sb2) {
+    }
 
 protected:
-   // called when one char needs to be written
-   int overflow(int c) override {
-      if (c == EOF) return !EOF;
-      const int r1 = sb1->sputc(static_cast<char>(c));
-      const int r2 = sb2->sputc(static_cast<char>(c));
-      return (r1 == EOF || r2 == EOF) ? EOF : c;
-   }
+    // called when one char needs to be written
+    int overflow(int c) override {
+        if (c == EOF) return !EOF;
+        const int r1 = sb1->sputc(static_cast<char>(c));
+        const int r2 = sb2->sputc(static_cast<char>(c));
+        return (r1 == EOF || r2 == EOF) ? EOF : c;
+    }
 
-   int sync() override {
-      int const r1 = sb1->pubsync();
-      int const r2 = sb2->pubsync();
-      return (r1 == 0 && r2 == 0) ? 0 : -1;
-   }
+    int sync() override {
+        int const r1 = sb1->pubsync();
+        int const r2 = sb2->pubsync();
+        return (r1 == 0 && r2 == 0) ? 0 : -1;
+    }
 
 private:
-   std::streambuf* sb1;
-   std::streambuf* sb2;
+    std::streambuf* sb1;
+    std::streambuf* sb2;
 };
 
 class StreamOverdub : public std::ostream {
 public:
-   StreamOverdub(std::ostream& o1, std::ostream& o2)
-      : std::ostream(&tbuf)
-      , tbuf(o1.rdbuf(), o2.rdbuf()) {
-   }
+    StreamOverdub(std::ostream& o1, std::ostream& o2)
+        : std::ostream(&tbuf)
+        , tbuf(o1.rdbuf(), o2.rdbuf()) {
+    }
 
 private:
-   StreambufOverdub tbuf;
+    StreambufOverdub tbuf;
 };
 
 int main()
 {
-    constexpr BigInt SPIN_STEP = 4294967296ll;
     constexpr size_t MAX_DIGITS_AFTER_COMMA = std::numeric_limits<uint64_t>::digits10;
 
     std::ofstream file("mined coins.txt", std::ios::trunc);
@@ -429,15 +400,19 @@ int main()
 
         if (headsRough.isHalf() || tailsRough.isHalf()) {
             out << "Tossed: " << prettifyBigInt(experiment.tossed) << std::endl;
-            out << "Heads:  " << prettifyBigInt(experiment.heads) << ", " << headsDetailed.toString() << std::endl;
-            out << "Tails:  " << prettifyBigInt(experiment.getTails()) << ", " << tailsDetailed.toString() << std::endl;
-            out << "Time:   " << prettyDuration(experiment.timePassed) << std::endl << std::endl;
+            out << " Heads: " << prettifyBigInt(experiment.heads) << ", " << headsDetailed.toString() << std::endl;
+            out << " Tails: " << prettifyBigInt(experiment.getTails()) << ", " << tailsDetailed.toString() << std::endl;
+            out << "  Time: " << prettyDuration(experiment.timePassed) << std::endl << std::endl;
             out.flush();
             return true;
         }
 
         return false;
     };
+
+    constexpr BigInt MIN_SPIN_STEP = SIMD_BATCH_BITS;
+    constexpr BigInt MAX_SPIN_STEP = 4294967296;
+    size_t step = MIN_SPIN_STEP;
     
     for (size_t digitsAfterComma = 1; ; ++digitsAfterComma) {
         out << "precision: " << digitsAfterComma << '\n';
@@ -447,7 +422,8 @@ int main()
         }
 
         while (true) {
-            experiment.spin(SPIN_STEP);
+            step = experiment.tossed < step ? step : std::min(step * 2, MAX_SPIN_STEP);
+            experiment.spin(step);
             if (reportSuccess(digitsAfterComma)) {
                 break;
             }
