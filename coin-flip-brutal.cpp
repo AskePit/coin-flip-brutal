@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <new>
 #include <immintrin.h>
+#include <string>
+#include <sstream>
 
 using namespace std::chrono;
 using Clock = steady_clock;
@@ -127,31 +129,31 @@ struct LCG64 {
 };
 
 struct XorShift64 {
-   using result_type = BigInt;
-   uint64_t state;
+    using result_type = BigInt;
+    uint64_t state;
 
-   XorShift64(uint64_t seed = 88172645463325252ULL) : state(seed) {}
+    XorShift64(uint64_t seed = 88172645463325252ULL) : state(seed) {}
 
-   uint64_t operator()() {
-      state ^= state >> 12;
-      state ^= state << 25;
-      state ^= state >> 27;
-      return state; // full 64-bit random integer
-   }
+    uint64_t operator()() {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        return state; // full 64-bit random integer
+    }
 };
 
 struct HwRandom64 {
-   using result_type = BigInt;
+    using result_type = BigInt;
 
-   HwRandom64(uint64_t seed = 88172645463325252ULL) { (void)seed; }
+    HwRandom64(uint64_t seed = 88172645463325252ULL) { (void)seed; }
 
-   uint64_t operator()() {
-      uint64_t val;
-      if (_rdrand64_step(&val)) {
-         return val;
-      }
-      throw std::runtime_error("RDRAND failed");
-   }
+    uint64_t operator()() {
+        uint64_t val;
+        if (_rdrand64_step(&val)) {
+            return val;
+        }
+        throw std::runtime_error("RDRAND failed");
+    }
 };
 
 struct alignas(std::hardware_destructive_interference_size) IntFuture
@@ -159,115 +161,243 @@ struct alignas(std::hardware_destructive_interference_size) IntFuture
     std::future<BigInt> val;
 };
 
-static constexpr size_t SZ = 32;
+static constexpr size_t SIMD_BATCH = 32;
+static_assert(SIMD_BATCH % 4 == 0, "shouldda be multiple of four!");
 
-static uint64_t avx2_popcount_sum(const uint64_t* data) {
-   static const __m256i lut = _mm256_setr_epi8(
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
-   );
-
-   __m256i total = _mm256_setzero_si256();
-   const __m256i zeroF = _mm256_set1_epi8(0x0F);
-
-   size_t i = 0;
-   for (; i < SZ; i += 4) {
-      __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(&data[i]));
-
-      __m256i lo = _mm256_and_si256(v, zeroF);
-      __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), zeroF);
-
-      __m256i cnt = _mm256_add_epi8(
-         _mm256_shuffle_epi8(lut, lo),
-         _mm256_shuffle_epi8(lut, hi)
-      );
-
-      total = _mm256_add_epi64(total, _mm256_sad_epu8(cnt, _mm256_setzero_si256()));
-   }
-
-   __m128i low128 = _mm256_castsi256_si128(total);
-   __m128i high128 = _mm256_extracti128_si256(total, 1);
-   __m128i sum128 = _mm_add_epi64(low128, high128);
-   uint64_t result = _mm_cvtsi128_si64(sum128) + static_cast<uint64_t>(_mm_extract_epi64(sum128, 1));
-
-   return result;
+static uint64_t scalarPopcount(const uint64_t* data) {
+    uint64_t sum = 0;
+    for (size_t i = 0; i < SIMD_BATCH; i++) {
+        sum += std::popcount(data[i]);
+    }
+    return sum;
 }
 
-struct alignas(std::hardware_destructive_interference_size) ThreadData
-{
-   LCG64::result_type bits[SZ];
-   BigInt localHeads{0};
-};
+static uint64_t avx2Popcount(const uint64_t* data) {
+    static const __m256i lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
+    );
+
+    __m256i total = _mm256_setzero_si256();
+    const __m256i zeroF = _mm256_set1_epi8(0x0F);
+
+    size_t i = 0;
+    for (; i < SIMD_BATCH; i += 4) {
+        __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(&data[i]));
+
+        __m256i lo = _mm256_and_si256(v, zeroF);
+        __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), zeroF);
+
+        __m256i cnt = _mm256_add_epi8(
+            _mm256_shuffle_epi8(lut, lo),
+            _mm256_shuffle_epi8(lut, hi)
+        );
+
+        total = _mm256_add_epi64(total, _mm256_sad_epu8(cnt, _mm256_setzero_si256()));
+    }
+
+    __m128i low128 = _mm256_castsi256_si128(total);
+    __m128i high128 = _mm256_extracti128_si256(total, 1);
+    __m128i sum128 = _mm_add_epi64(low128, high128);
+    uint64_t result = _mm_cvtsi128_si64(sum128) + static_cast<uint64_t>(_mm_extract_epi64(sum128, 1));
+
+    return result;
+}
+
+static uint64_t avx512Popcount(const uint64_t* data) {
+    __m512i acc = _mm512_setzero_si512();
+    size_t i = 0;
+    for (; i < SIMD_BATCH; i += 8) {
+        __m512i v = _mm512_loadu_si512(&data[i]);
+        __m512i pc = _mm512_popcnt_epi64(v);
+        acc = _mm512_add_epi64(acc, pc);
+    }
+    uint64_t result = _mm512_reduce_add_epi64(acc);
+    return result;
+}
 
 struct Experiment
 {
     using Generator = LCG64;
     using BitsType = Generator::result_type;
 
-    BigInt n = 0;
     BigInt heads = 0;
-    BigInt tails = 0;
+    BigInt tossed = 0;
+    nanoseconds timePassed{};
 
     static constexpr size_t BITS_COUNT = std::numeric_limits<BitsType>::digits;
 
-    Experiment(BigInt n_)
-        : n(n_) {
-        if (n % 64 != 0) {
-            std::cerr << "Error: n must be a multiple of 64, got " << n << "\n";
+    void spin(BigInt n) {
+        if (n % (SIMD_BATCH * 64) != 0) {
+            std::cerr << "Error: n must be a multiple of " << SIMD_BATCH << ", got " << n << std::endl;
             std::abort();
         }
-    }
-
-    void spin() {
         const BigInt steps = n / BITS_COUNT;
-        const size_t threadsCount = std::max(std::thread::hardware_concurrency()*64, 1u);
-        const BigInt chunkSize = steps / threadsCount;
+        const size_t threadsCount = std::max(std::thread::hardware_concurrency() * 64, 1u);
+        BigInt chunkSize = steps / threadsCount;
+
+        using namespace std::chrono;
+        using clock = high_resolution_clock;
 
         const auto thread = [this, chunkSize]() -> BigInt {
-            ThreadData data;
-            data.bits[SZ - 1] = std::random_device{}();
+            Generator gen{ std::random_device{}() };
+            BigInt localHeads = 0;
+            alignas(std::hardware_destructive_interference_size) BitsType bits[SIMD_BATCH];
 
-            for (BigInt i = 0; i < chunkSize / SZ; ++i) {
-               data.bits[0] = data.bits[SZ - 1] * 6364136223846793005 + 1;
-               for (int j = 1; j < SZ; ++j) {
-                   data.bits[j] = data.bits[j-1] * 6364136223846793005 + 1;
-               }
-
-               data.localHeads += avx2_popcount_sum(&data.bits[0]);
+            for (BigInt i = 0; i < chunkSize / SIMD_BATCH; ++i) {
+                for (int j = 0; j < SIMD_BATCH; ++j) {
+                    bits[j] = gen();
+                }
+                localHeads += avx2Popcount(&bits[0]);
             }
-            return data.localHeads;
+            return localHeads;
         };
 
-        std::vector<std::future<BigInt>> threadHeads(threadsCount - 1);
+        auto start = clock::now();
+
+        std::vector<IntFuture> threadHeads(threadsCount - 1);
         for (auto& f : threadHeads) {
-            f = std::async(thread);
+            f.val = std::async(thread);
         }
 
         heads += thread();
         for (auto&& fut : threadHeads) {
-            heads += fut.get();
+            heads += fut.val.get();
         }
 
-        tails = n - heads;
+        tossed += n;
+        auto dt = Clock::now() - start;
+        timePassed += dt;
+    }
+
+    BigInt getTails() const {
+        return tossed - heads;
     }
 };
 
+class Divider
+{
+public:
+    Divider(BigInt nom_, BigInt denom_)
+        : nom(nom_)
+        , denom(denom_)
+    {}
+
+    int operator()() {
+        if (nom == 0) {
+            return -1;
+        }
+
+        nom *= 10;
+        if (nom < denom) {
+            return 0;
+        }
+
+        BigInt acc = denom;
+        while (acc <= nom) {
+            acc += denom;
+        }
+        acc -= denom;
+
+        int digit = static_cast<int>(acc / denom);
+        nom -= acc;
+
+        return digit;
+    }
+
+private:
+    BigInt nom{};
+    BigInt denom{};
+};
+
+class Decimal
+{
+public:
+    Decimal(size_t digitsAfterComma_, uint64_t underlying_ = 0)
+       : digitsAfterComma(digitsAfterComma_)
+       , underlying(underlying_)
+    {
+        scale = static_cast<size_t>(std::pow(10, digitsAfterComma));
+    }
+
+    size_t getScale() const {
+        return scale;
+    }
+
+    void addFracts(size_t fracts) {
+       underlying += fracts;
+    }
+
+    bool isHalf() const {
+        return underlying == 5 * (scale/10);
+    }
+
+    std::string toString() const {
+        std::string res("0.");
+        res += std::to_string(underlying);
+        while (res[res.size() - 1] == '0') {
+            res.resize(res.size() - 1);
+        }
+
+        return res;
+    }
+
+private:
+    size_t digitsAfterComma{};
+    size_t scale{};
+    uint64_t underlying{};
+};
+
+static Decimal calcPercent(BigInt nom, BigInt denom, size_t digitsAfterComma) {
+    Decimal res(digitsAfterComma);
+    Divider divider(nom, denom);
+
+    size_t scale = res.getScale() / 10;
+
+    while (scale != 0) {
+        int digit = divider();
+        if (digit < 0) {
+            break;
+        }
+        res.addFracts(digit * scale);
+        scale /= 10;
+    }
+
+    // rounding
+    int digit = divider();
+    if (digit >= 5) {
+        res.addFracts(1);
+    }
+
+    return res;
+}
+
 int main()
 {
-   constexpr BigInt STEP = 4'294'967'296ll;
-   constexpr BigInt AIM = 68'719'476'736ll;
-   constexpr BigInt INTERATIONS = 16;
+    constexpr BigInt SPIN_STEP = 4294967296ll;
+    constexpr size_t MAX_DIGITS_AFTER_COMMA = std::numeric_limits<uint64_t>::digits10;
 
-   constexpr BigInt START = STEP * (16 - INTERATIONS) + STEP;
+    Experiment experiment;
+    for (size_t digitsAfterComma = 1; ; ++digitsAfterComma) {
+        std::cout << "precision: " << digitsAfterComma << std::endl;
 
-   for (BigInt n = START; n <= AIM; n += STEP) {
-        std::cout << prettifyBigInt(n) << " rounds" << std::endl;
-        Experiment experiment(n);
-        auto dt = measure(std::bind(&Experiment::spin, &experiment));
+        while (true) {
+            experiment.spin(SPIN_STEP);
+            Decimal headsRough = calcPercent(experiment.heads, experiment.tossed, digitsAfterComma);
+            Decimal tailsRough = calcPercent(experiment.getTails(), experiment.tossed, digitsAfterComma);
 
-        BenchmarkStats stats(n, experiment.heads, dt);
-        stats.print();
-    };
+            Decimal headsDetailed = calcPercent(experiment.heads, experiment.tossed, MAX_DIGITS_AFTER_COMMA);
+            Decimal tailsDetailed = calcPercent(experiment.getTails(), experiment.tossed, MAX_DIGITS_AFTER_COMMA);
+
+            if (headsRough.isHalf() || tailsRough.isHalf()) {
+                std::cout << "Tossed: " << prettifyBigInt(experiment.tossed) << std::endl;
+                std::cout << "Heads:  " << prettifyBigInt(experiment.heads) << ", " << headsDetailed.toString() << std::endl;
+                std::cout << "Tails:  " << prettifyBigInt(experiment.getTails()) << ", " << tailsDetailed.toString() << std::endl;
+                std::cout << "Time:   " << prettyDuration(experiment.timePassed) << std::endl << std::endl;
+                break;
+            }
+        }
+    }
 
     return 0;
 }
