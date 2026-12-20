@@ -1,17 +1,16 @@
 #include <cstdint>
 #include <limits>
 #include <iostream>
-#include <iomanip>
 #include <chrono>
 #include <random>
-#include <functional>
 #include <future>
 #include <new>
 #include <immintrin.h>
 #include <string>
 #include <sstream>
 #include <fstream>
-#include <array>
+#include <type_traits>
+#include <vector>
 
 using namespace std::chrono;
 using Clock = high_resolution_clock;
@@ -333,8 +332,51 @@ private:
     StreambufOverdub tbuf;
 };
 
-int main()
+template<typename Func>
+auto measure(Func&& f) -> decltype(f())
 {
+    using namespace std::chrono;
+    using clock = high_resolution_clock;
+
+    auto start = clock::now();
+
+    auto summarize = [&start]() {
+        auto dt = Clock::now() - start;
+        std::cout << "Time: " << prettyDuration(dt) << std::endl;
+    };
+
+    if constexpr (std::is_same_v<decltype(f()), void>) {
+        f();
+        summarize();
+    }
+    else {
+        auto res = f();
+        summarize();
+        return res;
+    }
+}
+
+static void benchmark() {
+    constexpr BigInt STEP = 4'294'967'296ll;
+    constexpr BigInt AIM = 68'719'476'736ll;
+    constexpr BigInt INTERATIONS = 16;
+
+    constexpr BigInt START = STEP * (16 - INTERATIONS) + STEP;
+
+    for (BigInt n = START; n <= AIM; n += STEP) {
+        std::cout << prettifyBigInt(n) << " rounds" << std::endl;
+        Experiment experiment;
+        measure([&] { experiment.spin(n); });
+
+        const double headsPercent = static_cast<double>(experiment.heads) / n * 100.0;
+        const double tailsPercent = static_cast<double>(experiment.getTails()) / n * 100.0;
+
+        std::cout << "Heads: " << prettifyBigInt(experiment.heads) << ", " << headsPercent << "%" << std::endl;
+        std::cout << "Tails: " << prettifyBigInt(experiment.getTails()) << ", " << tailsPercent << "%" << std::endl << std::endl;
+    };
+}
+
+static void miner() {
     constexpr size_t MAX_DIGITS_AFTER_COMMA = std::numeric_limits<uint64_t>::digits10;
 
     std::ofstream file("mined coins.txt", std::ios::trunc);
@@ -359,12 +401,12 @@ int main()
         }
 
         return false;
-    };
+        };
 
     constexpr BigInt MIN_SPIN_STEP = SIMD_BATCH_BITS;
     constexpr BigInt MAX_SPIN_STEP = 4294967296;
     size_t step = MIN_SPIN_STEP;
-    
+
     for (size_t digitsAfterComma = 1; ; ++digitsAfterComma) {
         out << "precision: " << digitsAfterComma << '\n';
 
@@ -380,6 +422,12 @@ int main()
             }
         }
     }
+}
+
+int main()
+{
+    benchmark();
+    //miner();
 
     return 0;
 }
