@@ -2,22 +2,20 @@
 #include <iostream>
 #include <chrono>
 #include <random>
-#include <functional>
+#include <future>
+#include <new>
+#include <immintrin.h>
 #include <string>
 #include <sstream>
 #include <ios>
 #include <type_traits>
 #include <bit>
-#include <future>
 #include <vector>
 #include <thread>
 #include <limits>
 #include <cstdlib>
 #include <algorithm>
-#include <new>
-#include <immintrin.h>
 #include <fstream>
-#include <array>
 
 using namespace std::chrono;
 using Clock = steady_clock;
@@ -205,19 +203,24 @@ struct Experiment
             std::cerr << "Error: n must be a multiple of " << SIMD_BATCH_BITS << ", got " << n << std::endl;
             std::abort();
         }
-        const BigInt steps = n / BITS_COUNT;
+        // Distribute whole SIMD batches exactly: every thread gets batches / threadsCount,
+        // and the first (batches % threadsCount) threads get one extra.
+        // Total flips performed == n, so tossed/tails accounting stays exact.
+        const BigInt batches = n / SIMD_BATCH_BITS;
         const size_t threadsCount = std::max(std::thread::hardware_concurrency() * 64, 1u);
-        BigInt chunkSize = steps / threadsCount;
+        const BigInt baseBatches = batches / threadsCount;
+        const BigInt extraBatches = batches % threadsCount;
 
         using namespace std::chrono;
         using clock = high_resolution_clock;
 
-        const auto thread = [this, chunkSize]() -> BigInt {
+        const auto thread = [baseBatches, extraBatches](size_t index) -> BigInt {
+            const BigInt myBatches = baseBatches + (index < extraBatches ? 1 : 0);
             Generator gen{ std::random_device{}() };
             BigInt localHeads = 0;
             alignas(std::hardware_destructive_interference_size) BitsType bits[SIMD_BATCH];
 
-            for (BigInt i = 0; i < chunkSize / SIMD_BATCH; ++i) {
+            for (BigInt i = 0; i < myBatches; ++i) {
                 for (int j = 0; j < SIMD_BATCH; ++j) {
                     bits[j] = gen();
                 }
@@ -229,11 +232,11 @@ struct Experiment
         auto start = clock::now();
 
         std::vector<IntFuture> threadHeads(threadsCount - 1);
-        for (auto& f : threadHeads) {
-            f.val = std::async(thread);
+        for (size_t t = 0; t < threadHeads.size(); ++t) {
+            threadHeads[t].val = std::async(thread, t + 1);
         }
 
-        heads += thread();
+        heads += thread(0);
         for (auto&& fut : threadHeads) {
             heads += fut.val.get();
         }
@@ -382,8 +385,23 @@ private:
     StreambufOverdub tbuf;
 };
 
-int main()
-{
+static void benchmark() {
+    constexpr BigInt STEP = 4'294'967'296ll;
+    constexpr BigInt AIM = 68'719'476'736ll;
+    constexpr BigInt INTERATIONS = 16;
+
+    constexpr BigInt START = STEP * (16 - INTERATIONS) + STEP;
+
+    for (BigInt n = START; n <= AIM; n += STEP) {
+        Experiment experiment;
+        auto dt = measure([&] { experiment.spin(n); });
+
+        BenchmarkStats stats(n, experiment.heads, dt);
+        stats.print();
+    };
+}
+
+static void miner() {
     constexpr size_t MAX_DIGITS_AFTER_COMMA = std::numeric_limits<uint64_t>::digits10;
 
     std::ofstream file("mined coins.txt", std::ios::trunc);
@@ -408,12 +426,12 @@ int main()
         }
 
         return false;
-    };
+        };
 
     constexpr BigInt MIN_SPIN_STEP = SIMD_BATCH_BITS;
     constexpr BigInt MAX_SPIN_STEP = 4294967296;
     size_t step = MIN_SPIN_STEP;
-    
+
     for (size_t digitsAfterComma = 1; ; ++digitsAfterComma) {
         out << "precision: " << digitsAfterComma << '\n';
 
@@ -429,6 +447,12 @@ int main()
             }
         }
     }
+}
+
+int main()
+{
+    benchmark();
+    //miner();
 
     return 0;
 }
