@@ -151,19 +151,24 @@ struct Experiment
             std::cerr << "Error: n must be a multiple of " << SIMD_BATCH_BITS << ", got " << n << std::endl;
             std::abort();
         }
-        const BigInt steps = n / BITS_COUNT;
+        // Distribute whole SIMD batches exactly: every thread gets batches / threadsCount,
+        // and the first (batches % threadsCount) threads get one extra.
+        // Total flips performed == n, so tossed/tails accounting stays exact.
+        const BigInt batches = n / SIMD_BATCH_BITS;
         const size_t threadsCount = std::max(std::thread::hardware_concurrency() * 64, 1u);
-        BigInt chunkSize = steps / threadsCount;
+        const BigInt baseBatches = batches / threadsCount;
+        const BigInt extraBatches = batches % threadsCount;
 
         using namespace std::chrono;
         using clock = high_resolution_clock;
 
-        const auto thread = [this, chunkSize]() -> BigInt {
+        const auto thread = [baseBatches, extraBatches](size_t index) -> BigInt {
+            const BigInt myBatches = baseBatches + (index < extraBatches ? 1 : 0);
             Generator gen{ std::random_device{}() };
             BigInt localHeads = 0;
             alignas(std::hardware_destructive_interference_size) BitsType bits[SIMD_BATCH];
 
-            for (BigInt i = 0; i < chunkSize / SIMD_BATCH; ++i) {
+            for (BigInt i = 0; i < myBatches; ++i) {
                 for (int j = 0; j < SIMD_BATCH; ++j) {
                     bits[j] = gen();
                 }
@@ -175,11 +180,11 @@ struct Experiment
         auto start = clock::now();
 
         std::vector<IntFuture> threadHeads(threadsCount - 1);
-        for (auto& f : threadHeads) {
-            f.val = std::async(thread);
+        for (size_t t = 0; t < threadHeads.size(); ++t) {
+            threadHeads[t].val = std::async(thread, t + 1);
         }
 
-        heads += thread();
+        heads += thread(0);
         for (auto&& fut : threadHeads) {
             heads += fut.val.get();
         }
