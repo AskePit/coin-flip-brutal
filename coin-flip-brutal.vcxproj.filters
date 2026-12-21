@@ -19,4 +19,8 @@
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
+  <ItemGroup>
+    <None Include="toss_coins.comp" />
+    <None Include="toss_coins.comp.spv" />
+  </ItemGroup>
 </Project>
