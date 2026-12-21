@@ -17,6 +17,10 @@
 #include <algorithm>
 #include <fstream>
 
+#include <vulkan/vulkan.h>
+
+#define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { printf("VK error %d at line %d\n", r_, __LINE__); exit(1);} } while(0)
+
 using namespace std::chrono;
 using Clock = steady_clock;
 
@@ -449,10 +453,95 @@ static void miner() {
     }
 }
 
+static std::vector<char> readFile(const char* p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
+}
+
+static void gpu_main() {
+    VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO }; ai.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO }; ici.pApplicationInfo = &ai;
+    VkInstance inst; VK(vkCreateInstance(&ici, nullptr, &inst));
+    uint32_t n = 0; vkEnumeratePhysicalDevices(inst, &n, nullptr);
+    std::vector<VkPhysicalDevice> pds(n); vkEnumeratePhysicalDevices(inst, &n, pds.data());
+    VkPhysicalDevice pd = pds[0];
+    for (auto d : pds) { VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(d, &p); printf("device: %s (type %d)\n", p.deviceName, p.deviceType); if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { pd = d; break; } }
+    VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(pd, &props); printf("using: %s\n", props.deviceName);
+    VkPhysicalDeviceFeatures feats; vkGetPhysicalDeviceFeatures(pd, &feats);
+    uint32_t qn = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(qn); vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, qf.data());
+    uint32_t qi = 0; for (uint32_t i = 0; i < qn; ++i) if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qi = i; break; }
+    float pr = 1.f; VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO }; qci.queueFamilyIndex = qi; qci.queueCount = 1; qci.pQueuePriorities = &pr;
+    VkPhysicalDeviceFeatures en{}; en.shaderInt64 = feats.shaderInt64;
+    VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO }; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.pEnabledFeatures = &en;
+    VkDevice dev; VK(vkCreateDevice(pd, &dci, nullptr, &dev));
+    VkQueue q; vkGetDeviceQueue(dev, qi, 0, &q);
+    printf("shaderInt64: %d\n", (int)feats.shaderInt64);
+
+    const uint32_t THREADS = 1u << 20, ITERS = 4096; // 32-bit words per thread
+    VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO }; bci.size = THREADS * 4; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf; VK(vkCreateBuffer(dev, &bci, nullptr, &buf));
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, buf, &mr);
+    VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    uint32_t mt = 0; for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { mt = i; break; }
+    VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO }; mai.allocationSize = mr.size; mai.memoryTypeIndex = mt;
+    VkDeviceMemory mem; VK(vkAllocateMemory(dev, &mai, nullptr, &mem)); VK(vkBindBufferMemory(dev, buf, mem, 0));
+    uint32_t* mapped; VK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, (void**)&mapped));
+
+    VkDescriptorSetLayoutBinding b{}; b.binding = 0; b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b.descriptorCount = 1; b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dlci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO }; dlci.bindingCount = 1; dlci.pBindings = &b;
+    VkDescriptorSetLayout dsl; VK(vkCreateDescriptorSetLayout(dev, &dlci, nullptr, &dsl));
+    VkPushConstantRange pcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+    VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }; plci.setLayoutCount = 1; plci.pSetLayouts = &dsl; plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
+    VkPipelineLayout pl; VK(vkCreatePipelineLayout(dev, &plci, nullptr, &pl));
+    VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+    VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO }; dpci.maxSets = 1; dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
+    VkDescriptorPool dp; VK(vkCreateDescriptorPool(dev, &dpci, nullptr, &dp));
+    VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO }; dsai.descriptorPool = dp; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
+    VkDescriptorSet ds; VK(vkAllocateDescriptorSets(dev, &dsai, &ds));
+    VkDescriptorBufferInfo dbi{ buf, 0, VK_WHOLE_SIZE };
+    VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }; w.dstSet = ds; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &dbi; vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+    VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }; cpci.queueFamilyIndex = qi; cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool cp; VK(vkCreateCommandPool(dev, &cpci, nullptr, &cp));
+    VkCommandBufferAllocateInfo cbai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO }; cbai.commandPool = cp; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
+    VkCommandBuffer cb; VK(vkAllocateCommandBuffers(dev, &cbai, &cb));
+
+    auto code = readFile("toss_coins.comp.spv");
+    VkShaderModuleCreateInfo smci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO }; smci.codeSize = code.size(); smci.pCode = (const uint32_t*)code.data();
+    VkShaderModule sm; VK(vkCreateShaderModule(dev, &smci, nullptr, &sm));
+    VkComputePipelineCreateInfo cpi{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO }; cpi.layout = pl;
+    cpi.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr };
+    VkPipeline pipe; VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe));
+    std::vector<double> times; double zsum = 0; int zc = 0; double bitsPerRun = 0;
+    for (int rep = 0; rep < 21; ++rep) {
+        uint32_t pc[2] = { 0x1234567u + (uint32_t)rep * 7919u + (uint32_t)104729u, ITERS };
+        VK(vkResetCommandBuffer(cb, 0));
+        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; VK(vkBeginCommandBuffer(cb, &bi));
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+        vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pc);
+        vkCmdDispatch(cb, THREADS / 256, 1, 1);
+        VK(vkEndCommandBuffer(cb));
+        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        VK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(q));
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        uint64_t heads = 0; for (uint32_t i = 0; i < THREADS; ++i) heads += mapped[i];
+        uint32_t iters = ITERS;
+        double bits = (double)THREADS * iters * 32.0; bitsPerRun = bits;
+        if (rep > 0) times.push_back(ms);
+        double z = (heads - bits / 2) / (std::sqrt(bits) / 2); zsum += z * z; ++zc;
+    }
+    std::sort(times.begin(), times.end());
+    double med = times[times.size() / 2];
+    printf("median %8.2f ms  %7.1f Gflips/s   z-rms %.2f\n", med, bitsPerRun / (med * 1e-3) / 1e9, std::sqrt(zsum / zc));
+}
+
 int main()
 {
-    benchmark();
+    //benchmark();
     //miner();
+    gpu_main();
 
     return 0;
 }
