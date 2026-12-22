@@ -13,6 +13,7 @@
 #include <fstream>
 #include <type_traits>
 #include <vector>
+#include <ratio>
 
 #include <vulkan/vulkan.h>
 
@@ -338,16 +339,88 @@ private:
     StreambufOverdub tbuf;
 };
 
-template<typename Func>
+template<typename Func, bool DoPrint = false>
 Clock::duration measure(Func&& f)
 {
     auto start = Clock::now();
     f();
     auto dt = Clock::now() - start;
-    std::cout << "Time: " << prettyDuration(dt) << std::endl;
+
+    if constexpr (DoPrint) {
+        std::cout << "Time: " << prettyDuration(dt) << std::endl;
+    }
 
     return dt;
 }
+
+using TFlipsPerSec = double;
+
+struct BenchmarkStats {
+    BigInt tossed;
+    BigInt heads;
+    BigInt tails;
+    Clock::duration dt;
+    Clock::duration cpuDt{};
+    TFlipsPerSec speed;
+
+    void print() const {
+        std::cout << "Time: " << prettyDuration(dt) << std::endl;
+        if (cpuDt.count()) {
+            std::cout << "CPU part took " << prettyDuration(cpuDt) << std::endl;
+        }
+        const double headsPercent = static_cast<double>(heads) / tossed * 100.0;
+        const double tailsPercent = static_cast<double>(tails) / tossed * 100.0;
+
+        std::cout << "Heads: " << prettifyBigInt(heads) << ", " << headsPercent << "%" << std::endl;
+        std::cout << "Tails: " << prettifyBigInt(tails) << ", " << tailsPercent << "%" << std::endl;
+        std::cout << "Speed: " << speed << " Tflips/s" << std::endl << std::endl;
+    }
+
+    static BenchmarkStats MakeHeadsTails(BigInt heads_, BigInt tails_, Clock::duration dt_) {
+        BenchmarkStats stats {
+            .tossed = heads_ + tails_,
+            .heads = heads_,
+            .tails = tails_,
+            .dt = dt_
+        };
+        stats.speed = CalcSpeed(stats.tossed, stats.dt);
+        return stats;
+    }
+
+    static BenchmarkStats MakeTossedHeads(BigInt tossed_, BigInt heads_, Clock::duration dt_) {
+        BenchmarkStats stats {
+            .tossed = tossed_,
+            .heads = heads_,
+            .tails = tossed_ - heads_,
+            .dt = dt_
+        };
+        stats.speed = CalcSpeed(stats.tossed, stats.dt);
+        return stats;
+    }
+
+    static BenchmarkStats MakeTossedTails(BigInt tossed_, BigInt tails_, Clock::duration dt_) {
+        BenchmarkStats stats {
+            .tossed = tossed_,
+            .heads = tossed_ - tails_,
+            .tails = tails_,
+            .dt = dt_
+        };
+        stats.speed = CalcSpeed(stats.tossed, stats.dt);
+        return stats;
+    }
+
+    static TFlipsPerSec CalcSpeed(BigInt tossed, Clock::duration dt) {
+        constexpr BigInt denominator = std::ratio_multiply<
+            std::tera,
+            Clock::duration::period
+        >::type::num;
+
+        double flipsPerDuration = static_cast<double>(tossed) / dt.count();
+        TFlipsPerSec teraFlipsPerSecond = flipsPerDuration / denominator;
+
+        return teraFlipsPerSecond;
+    }
+};
 
 static void cpuBenchmark() {
     constexpr BigInt AIM = TARGET_FLIPS;
@@ -357,13 +430,10 @@ static void cpuBenchmark() {
     for (BigInt n = START; n <= AIM; n += STEP) {
         std::cout << prettifyBigInt(n) << " rounds" << std::endl;
         Experiment experiment;
-        measure([&] { experiment.spin(n); });
+        auto dt = measure([&] { experiment.spin(n); });
 
-        const double headsPercent = static_cast<double>(experiment.heads) / n * 100.0;
-        const double tailsPercent = static_cast<double>(experiment.getTails()) / n * 100.0;
-
-        std::cout << "Heads: " << prettifyBigInt(experiment.heads) << ", " << headsPercent << "%" << std::endl;
-        std::cout << "Tails: " << prettifyBigInt(experiment.getTails()) << ", " << tailsPercent << "%" << std::endl << std::endl;
+        auto stats = BenchmarkStats::MakeTossedHeads(n, experiment.heads, dt);
+        stats.print();
     };
 }
 
@@ -505,7 +575,7 @@ static void gpuBenchmark() {
     std::cout << prettifyBigInt(tossed) << " rounds" << std::endl;
 
     Experiment cpu;
-    measure([&]() {
+    auto dt = measure([&]() {
         VK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
 
         std::future<void> cpuJob;
@@ -521,13 +591,9 @@ static void gpuBenchmark() {
     });
 
     const uint64_t heads = mapped->heads + cpu.heads;
-    std::cout << "CPU part took " << prettyDuration(cpu.timePassed) << std::endl;
-    const uint64_t tails = tossed - heads;
-    const double headsPercent = static_cast<double>(heads) / tossed * 100.0;
-    const double tailsPercent = static_cast<double>(tails) / tossed * 100.0;
-
-    std::cout << "Heads: " << prettifyBigInt(heads) << ", " << headsPercent << "%" << std::endl;
-    std::cout << "Tails: " << prettifyBigInt(tails) << ", " << tailsPercent << "%" << std::endl << std::endl;
+    auto stats = BenchmarkStats::MakeTossedHeads(tossed, heads, dt);
+    stats.cpuDt = cpu.timePassed;
+    stats.print();
 }
 
 int main()
