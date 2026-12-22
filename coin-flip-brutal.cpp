@@ -1,3 +1,5 @@
+#include "gpu_types.h"
+
 #include <cstdint>
 #include <iostream>
 #include <chrono>
@@ -85,6 +87,7 @@ struct BenchmarkStats {
     BigInt tossed;
     BigInt heads;
     Clock::duration dt;
+    Clock::duration cpuDt{};
     GFlipsPerSec speed;
 
     BenchmarkStats(BigInt tossed_, BigInt heads_, Clock::duration dt_)
@@ -105,6 +108,9 @@ struct BenchmarkStats {
         std::cout << "Heads: " << prettifyBigInt(heads) << ", " << headsPercent << "%" << std::endl;
         std::cout << "Tails: " << prettifyBigInt(tails) << ", " << tailsPercent << "%" << std::endl;
         std::cout << "Time:  " << prettyDuration(dt) << std::endl;
+        if (cpuDt.count()) {
+            std::cout << "CPU part took " << prettyDuration(cpuDt) << std::endl;
+        }
         std::cout << std::fixed << "Speed: " << speed << " Gflips/s" << std::endl << std::endl;
     }
 };
@@ -389,12 +395,10 @@ private:
     StreambufOverdub tbuf;
 };
 
-static void benchmark() {
-    constexpr BigInt STEP = 4'294'967'296ll;
-    constexpr BigInt AIM = 68'719'476'736ll;
-    constexpr BigInt INTERATIONS = 16;
-
-    constexpr BigInt START = STEP * (16 - INTERATIONS) + STEP;
+static void cpuBenchmark() {
+    constexpr BigInt AIM = TARGET_FLIPS;
+    constexpr BigInt STEP = AIM >> 1;
+    constexpr BigInt START = STEP;
 
     for (BigInt n = START; n <= AIM; n += STEP) {
         Experiment experiment;
@@ -405,7 +409,7 @@ static void benchmark() {
     };
 }
 
-static void miner() {
+static void cpuMiner() {
     constexpr size_t MAX_DIGITS_AFTER_COMMA = std::numeric_limits<uint64_t>::digits10;
 
     std::ofstream file("mined coins.txt", std::ios::trunc);
@@ -458,11 +462,10 @@ static std::vector<char> readFile(const char* p) {
     return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
 }
 
-#include "gpu_types.h"
 static_assert(sizeof(GpuResults) == 8);
 static_assert(offsetof(GpuResults, heads) == 0);
 
-static void gpu_main() {
+static void gpuBenchmark() {
     VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO }; ai.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO }; ici.pApplicationInfo = &ai;
     VkInstance inst; VK(vkCreateInstance(&ici, nullptr, &inst));
@@ -518,38 +521,57 @@ static void gpu_main() {
     VkPipeline pipe; VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe));
 
     uint32_t pc = { 0x1234567u + (uint32_t)std::random_device{}() * 7919u + (uint32_t)104729u };
+    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkMemoryBarrier toHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+
+    // fixed split: the GPU is roughly 13 times faster, so the CPU gets 1/16 of the groups
+    constexpr uint64_t FLIPS_PER_GROUP = uint64_t(GROUP_THREADS) * SHADER_ITERS * BITS_PER_ITER;
+    constexpr uint64_t CPU_GROUPS = 1 * GROUPS / 16;
+    constexpr uint64_t GPU_GROUPS = GROUPS - CPU_GROUPS;
+    constexpr uint64_t CPU_FLIPS = CPU_GROUPS * FLIPS_PER_GROUP;
+    constexpr uint64_t GPU_FLIPS = GPU_GROUPS * FLIPS_PER_GROUP;
+    static_assert(CPU_FLIPS + GPU_FLIPS == TARGET_FLIPS);
+    static_assert(CPU_FLIPS % SIMD_BATCH_BITS == 0);
+
     VK(vkResetCommandBuffer(cb, 0));
-    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; VK(vkBeginCommandBuffer(cb, &bi));
+    VK(vkBeginCommandBuffer(cb, &bi));
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
     vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pc);
-    vkCmdDispatch(cb, GROUPS, 1, 1);
-    VkMemoryBarrier toHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdDispatch(cb, GPU_GROUPS, 1, 1);
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
     VK(vkEndCommandBuffer(cb));
-    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    
-    constexpr uint64_t tossed = TARGET_FLIPS;
-    std::cout << prettifyBigInt(tossed) << " rounds" << std::endl;
 
+    constexpr uint64_t tossed = TARGET_FLIPS;
+
+    Experiment cpu;
     auto dt = measure([&]() {
         VK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
-        VK(vkQueueWaitIdle(q));
-    });
-    
-    const uint64_t heads = mapped->heads;
 
+        std::future<void> cpuJob;
+        if constexpr (CPU_FLIPS) {
+            cpuJob = std::async(std::launch::async, [&cpu] { cpu.spin(CPU_FLIPS); });
+        }
+
+        VK(vkQueueWaitIdle(q));
+
+        if constexpr (CPU_FLIPS) {
+            cpuJob.get();
+        }
+    });
+
+    const uint64_t heads = mapped->heads + cpu.heads;
     BenchmarkStats stats(tossed, heads, dt);
+    stats.cpuDt = cpu.timePassed;
     stats.print();
 }
 
 int main()
 {
-    //benchmark();
-    //miner();
-    gpu_main();
-
-    constexpr auto t = SHADER_ITERS;
+    cpuBenchmark();
+    //cpuMiner();
+    gpuBenchmark();
 
     return 0;
 }

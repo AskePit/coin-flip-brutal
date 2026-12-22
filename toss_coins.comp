@@ -31,7 +31,7 @@ void main() {
     uint s3 = pcg_hash(s2 + 3u);
 
     for (uint i = 0u; i < SHADER_ITERS; ++i) {
-        uint r = rotl32(s0 + s3, 7) + s0;
+        uint r = s0 + s3; // xoshiro128+
         uint t = s1 << 9;
         s2 ^= s0;
         s3 ^= s1;
