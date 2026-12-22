@@ -1,3 +1,5 @@
+#include "gpu_types.h"
+
 #include <cstdint>
 #include <limits>
 #include <iostream>
@@ -275,7 +277,7 @@ private:
     uint64_t underlying{};
 };
 
-Decimal calcPercent(BigInt nom, BigInt denom, size_t digitsAfterComma) {
+static Decimal calcPercent(BigInt nom, BigInt denom, size_t digitsAfterComma) {
     Decimal res(digitsAfterComma);
     Divider divider(nom, denom);
 
@@ -337,35 +339,20 @@ private:
 };
 
 template<typename Func>
-auto measure(Func&& f) -> decltype(f())
+Clock::duration measure(Func&& f)
 {
-    using namespace std::chrono;
-    using clock = high_resolution_clock;
+    auto start = Clock::now();
+    f();
+    auto dt = Clock::now() - start;
+    std::cout << "Time: " << prettyDuration(dt) << std::endl;
 
-    auto start = clock::now();
-
-    auto summarize = [&start]() {
-        auto dt = Clock::now() - start;
-        std::cout << "Time: " << prettyDuration(dt) << std::endl;
-    };
-
-    if constexpr (std::is_same_v<decltype(f()), void>) {
-        f();
-        summarize();
-    }
-    else {
-        auto res = f();
-        summarize();
-        return res;
-    }
+    return dt;
 }
 
-static void benchmark() {
-    constexpr BigInt STEP = 4'294'967'296ll;
-    constexpr BigInt AIM = 68'719'476'736ll;
-    constexpr BigInt INTERATIONS = 16;
-
-    constexpr BigInt START = STEP * (16 - INTERATIONS) + STEP;
+static void cpuBenchmark() {
+    constexpr BigInt AIM = TARGET_FLIPS;
+    constexpr BigInt STEP = AIM >> 1;
+    constexpr BigInt START = STEP;
 
     for (BigInt n = START; n <= AIM; n += STEP) {
         std::cout << prettifyBigInt(n) << " rounds" << std::endl;
@@ -380,7 +367,7 @@ static void benchmark() {
     };
 }
 
-static void miner() {
+static void cpuMiner() {
     constexpr size_t MAX_DIGITS_AFTER_COMMA = std::numeric_limits<uint64_t>::digits10;
 
     std::ofstream file("mined coins.txt", std::ios::trunc);
@@ -433,11 +420,10 @@ static std::vector<char> readFile(const char* p) {
     return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
 }
 
-#include "gpu_types.h"
 static_assert(sizeof(GpuResults) == 8);
 static_assert(offsetof(GpuResults, heads) == 0);
 
-static void gpu_main() {
+static void gpuBenchmark() {
     VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO }; ai.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO }; ici.pApplicationInfo = &ai;
     VkInstance inst; VK(vkCreateInstance(&ici, nullptr, &inst));
@@ -546,9 +532,9 @@ static void gpu_main() {
 
 int main()
 {
-    //benchmark();
-    //miner();
-    gpu_main();
+    cpuBenchmark();
+    //cpuMiner();
+    gpuBenchmark();
 
     return 0;
 }
