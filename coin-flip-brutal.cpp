@@ -493,26 +493,49 @@ static void gpu_main() {
     VkPipeline pipe; VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe));
 
     uint32_t pc = { 0x1234567u + (uint32_t)std::random_device{}() * 7919u + (uint32_t)104729u };
+    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkMemoryBarrier toHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+
+    // fixed split: the GPU is roughly 13 times faster, so the CPU gets 1/16 of the groups
+    constexpr uint64_t FLIPS_PER_GROUP = uint64_t(GROUP_THREADS) * SHADER_ITERS * BITS_PER_ITER;
+    constexpr uint64_t CPU_GROUPS = 1 * GROUPS / 16;
+    constexpr uint64_t GPU_GROUPS = GROUPS - CPU_GROUPS;
+    constexpr uint64_t CPU_FLIPS = CPU_GROUPS * FLIPS_PER_GROUP;
+    constexpr uint64_t GPU_FLIPS = GPU_GROUPS * FLIPS_PER_GROUP;
+    static_assert(CPU_FLIPS + GPU_FLIPS == TARGET_FLIPS);
+    static_assert(CPU_FLIPS % SIMD_BATCH_BITS == 0);
+
     VK(vkResetCommandBuffer(cb, 0));
-    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; VK(vkBeginCommandBuffer(cb, &bi));
+    VK(vkBeginCommandBuffer(cb, &bi));
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
     vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pc);
-    vkCmdDispatch(cb, GROUPS, 1, 1);
-    VkMemoryBarrier toHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdDispatch(cb, GPU_GROUPS, 1, 1);
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
     VK(vkEndCommandBuffer(cb));
-    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    
+
     constexpr uint64_t tossed = TARGET_FLIPS;
     std::cout << prettifyBigInt(tossed) << " rounds" << std::endl;
 
+    Experiment cpu;
     measure([&]() {
         VK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
+
+        std::future<void> cpuJob;
+        if constexpr (CPU_FLIPS) {
+            cpuJob = std::async(std::launch::async, [&cpu] { cpu.spin(CPU_FLIPS); });
+        }
+
         VK(vkQueueWaitIdle(q));
+
+        if constexpr (CPU_FLIPS) {
+            cpuJob.get();
+        }
     });
-    
-    const uint64_t heads = mapped->heads;
+
+    const uint64_t heads = mapped->heads + cpu.heads;
+    std::cout << "CPU part took " << prettyDuration(cpu.timePassed) << std::endl;
     const uint64_t tails = tossed - heads;
     const double headsPercent = static_cast<double>(heads) / tossed * 100.0;
     const double tailsPercent = static_cast<double>(tails) / tossed * 100.0;
@@ -526,8 +549,6 @@ int main()
     //benchmark();
     //miner();
     gpu_main();
-
-    constexpr auto t = SHADER_ITERS;
 
     return 0;
 }
