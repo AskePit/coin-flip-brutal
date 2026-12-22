@@ -23,4 +23,9 @@
     <None Include="toss_coins.comp" />
     <None Include="toss_coins.comp.spv" />
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="gpu_types.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+  </ItemGroup>
 </Project>

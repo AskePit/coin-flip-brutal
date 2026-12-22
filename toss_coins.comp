@@ -1,24 +1,46 @@
 #version 450
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer Out { uint partial[]; };
-layout(push_constant) uniform PC { uint seed; uint iters; } pc;
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_int64 : require
+#include "gpu_types.h"
+
+layout(local_size_x = GROUP_THREADS) in;
+
+layout(push_constant) uniform PC { uint seed; } pc;
+
+layout(std430, binding = 0) buffer Out {
+    GpuResults res;
+};
 
 uint pcg_hash(uint v) {
     uint state = v * 747796405u + 2891336909u;
     uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
     return (word >> 22u) ^ word;
 }
-uint rotl32(uint x, int k) { return (x << k) | (x >> (32 - k)); }
+
+uint rotl32(uint x, int k) {
+    return (x << k) | (x >> (32 - k));
+}
 
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint heads = 0u;
-    uint s0 = pcg_hash(gid ^ pc.seed), s1 = pcg_hash(s0 + 1u), s2 = pcg_hash(s1 + 2u), s3 = pcg_hash(s2 + 3u);
-    for (uint i = 0u; i < pc.iters; ++i) {
+
+    uint s0 = pcg_hash(gid);
+    uint s1 = pcg_hash(pc.seed);
+    uint s2 = pcg_hash(s0 ^ s1);
+    uint s3 = pcg_hash(s2 + 3u);
+
+    for (uint i = 0u; i < SHADER_ITERS; ++i) {
         uint r = rotl32(s0 + s3, 7) + s0;
         uint t = s1 << 9;
-        s2 ^= s0; s3 ^= s1; s1 ^= s2; s0 ^= s3; s2 ^= t; s3 = rotl32(s3, 11);
+        s2 ^= s0;
+        s3 ^= s1;
+        s1 ^= s2;
+        s0 ^= s3;
+        s2 ^= t;
+        s3 = rotl32(s3, 11);
         heads += uint(bitCount(r));
     }
-    partial[gid] = heads;
+
+    atomicAdd(res.heads, uint64_t(heads));
 }
