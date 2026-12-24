@@ -569,7 +569,7 @@ static void gpuBenchmark() {
 
 int main()
 {
-    cpuBenchmark();
+    //cpuBenchmark();
     //cpuMiner();
     gpuBenchmark();
 

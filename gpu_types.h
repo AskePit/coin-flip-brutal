@@ -9,11 +9,11 @@ struct GpuResults { // std430
     uint64_t heads;
 };
 
-#define TARGET_FLIPS (1ull << 43)
+#define TARGET_FLIPS (1ull << 44)
 #define BITS_PER_ITER (32)
 
 #define GROUP_THREADS (256)
-#define SHADER_ITERS (4096)
+#define SHADER_ITERS (1048576)
 
 #define GROUPS (TARGET_FLIPS / BITS_PER_ITER / SHADER_ITERS / GROUP_THREADS)
 
